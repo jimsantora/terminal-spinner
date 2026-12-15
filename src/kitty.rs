@@ -94,6 +94,11 @@ const FIRST_IMAGE_ID: u32 = 0x5350_0000;
 const PROBE_IMAGE_ID: u32 = FIRST_IMAGE_ID - 1;
 /// Give up on Kitty graphics after this many terminal errors.
 const MAX_FAILURES: u32 = 6;
+/// Image size multipliers (memory scales with the square). Terminals cap how
+/// much image data they keep (Ghostty defaults to 320MB, Rex about 128MB) and
+/// evict whole images past that, so when one of ours disappears we restart
+/// at the next smaller size instead of fighting the terminal for space.
+const SCALES: [f64; 4] = [1.0, 0.7, 0.5, 0.35];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct SetKey {
@@ -255,6 +260,7 @@ struct Encoded {
 struct Queue {
     gen: u64,
     geometry: Option<Geometry>,
+    scale: f64,
     urgent: VecDeque<Job>,
     background: VecDeque<Job>,
     /// Frames a worker has started on (this generation).
@@ -266,7 +272,7 @@ type Shared = Arc<(Mutex<Queue>, Condvar)>;
 
 fn worker(shared: Shared, tx: Sender<(Encoded, bool)>) {
     loop {
-        let (job, geometry) = {
+        let (job, geometry, scale) = {
             let (lock, cvar) = &*shared;
             let mut q = lock.lock().unwrap();
             loop {
@@ -277,13 +283,13 @@ fn worker(shared: Shared, tx: Sender<(Encoded, bool)>) {
                 match job {
                     Some(job) if job.gen != q.gen => continue,
                     Some(job) if !q.claimed.insert((job.key, job.bucket)) => continue,
-                    Some(job) => break (job, q.geometry.unwrap()),
+                    Some(job) => break (job, q.geometry.unwrap(), q.scale),
                     None => q = cvar.wait(q).unwrap(),
                 }
             }
         };
 
-        let (width, height, view) = geometry.image(job.key.max_side());
+        let (width, height, view) = geometry.image(job.key.max_side() * scale);
         let rgba = render_rgba(width, height, view, job.key.look(job.bucket));
         let mut z = ZlibEncoder::new(Vec::new(), Compression::fast());
         z.write_all(&rgba).unwrap();
@@ -326,6 +332,8 @@ pub struct KittyRenderer {
     workers: Vec<JoinHandle<()>>,
     gen: u64,
     geometry: Option<Geometry>,
+    /// Index into `SCALES`.
+    scale: usize,
     sets: HashMap<SetKey, SetState>,
     next_id: u32,
     /// Rendered frames waiting to be uploaded.
@@ -357,6 +365,7 @@ impl KittyRenderer {
             workers,
             gen: 0,
             geometry: None,
+            scale: 0,
             sets: HashMap::new(),
             next_id: FIRST_IMAGE_ID,
             ready: VecDeque::new(),
@@ -393,6 +402,7 @@ impl KittyRenderer {
         let mut q = lock.lock().unwrap();
         q.gen = self.gen;
         q.geometry = self.geometry;
+        q.scale = SCALES[self.scale];
         q.urgent.clear();
         q.background.clear();
         q.claimed.clear();
@@ -436,8 +446,9 @@ impl KittyRenderer {
     }
 
     /// Handle a Kitty graphics reply. We only ask for errors, so anything
-    /// that isn't `OK` means the terminal lost or rejected an image (for
-    /// example, evicted under storage pressure): forget it and re-render.
+    /// that isn't `OK` means the terminal lost or rejected an image. If it
+    /// was evicted (`ENOENT`) the terminal is short on image memory, so
+    /// start over at a smaller size. Anything else counts as a failure.
     pub fn on_response(&mut self, id: u32, message: &str, out: &mut Vec<u8>) {
         if message == "OK" {
             return;
@@ -445,6 +456,13 @@ impl KittyRenderer {
         let Some(&key) = self.sets.iter().find(|(_, s)| s.id == id).map(|(k, _)| k) else {
             return;
         };
+        if message.starts_with("ENOENT") && self.scale + 1 < SCALES.len() {
+            // Every image we sent is now suspect, and replies about the old
+            // ones will find no matching set, so they're ignored.
+            self.scale += 1;
+            self.reset(out);
+            return;
+        }
         self.failures += 1;
         if key.hue.is_some() {
             // Maybe the terminal doesn't understand the transient hint.
@@ -714,6 +732,42 @@ mod tests {
             assert!((v.sx * sx - radius).abs() < 1e-9, "{key:?}");
             assert!((v.sy * sy - radius).abs() < 1e-9, "{key:?}");
         }
+    }
+
+    #[test]
+    fn eviction_steps_down_the_image_size() {
+        let mut r = KittyRenderer::new();
+        r.geometry = Geometry::query();
+        let key = SetKey {
+            level: 0,
+            hue: None,
+        };
+        let frame = |bucket| Encoded {
+            gen: 0,
+            key,
+            bucket,
+            width: 2,
+            height: 2,
+            payload: "A".into(),
+        };
+        let mut out = Vec::new();
+        for step in 1..SCALES.len() {
+            r.transmit(frame(0), &mut out);
+            let id = r.sets[&key].id;
+            r.on_response(id, "ENOENT: image not found", &mut out);
+            assert_eq!(r.scale, step);
+            assert_eq!(r.failures, 0);
+            assert!(r.sets.is_empty());
+            // A second reply about the same lost image changes nothing.
+            r.on_response(id, "ENOENT: image not found", &mut out);
+            assert_eq!(r.scale, step);
+        }
+        // Out of sizes: now it counts as a failure.
+        r.transmit(frame(0), &mut out);
+        let id = r.sets[&key].id;
+        r.on_response(id, "ENOENT: image not found", &mut out);
+        assert_eq!(r.failures, 1);
+        r.shutdown(&mut out);
     }
 
     #[test]
