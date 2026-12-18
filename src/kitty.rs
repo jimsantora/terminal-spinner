@@ -86,9 +86,7 @@ const RAINBOW_BUCKETS: usize = 12;
 const FPS: f64 = 60.0;
 /// Upload at most this much image data per tick, so pre-warming never
 /// stalls the animation.
-const UPLOAD_BUDGET: usize = 128 << 10;
-/// Most background threads rendering frames at once.
-const MAX_WORKERS: usize = 3;
+const UPLOAD_BUDGET: usize = 512 << 10;
 /// Kitty's protocol limit for one escape code's payload chunk.
 const CHUNK: usize = 4096;
 /// Image ids we use; high enough to stay clear of other programs.
@@ -351,11 +349,10 @@ impl KittyRenderer {
     pub fn new() -> Self {
         let shared: Shared = Arc::default();
         let (tx, rx) = mpsc::channel();
-        // Leave plenty of CPU for the tick loop (and the terminal itself):
-        // with more workers, the first seconds of pre-rendering made ticks
-        // run late.
-        let n =
-            (std::thread::available_parallelism().map_or(2, |n| n.get()) / 2).clamp(1, MAX_WORKERS);
+        let n = std::thread::available_parallelism()
+            .map_or(2, |n| n.get())
+            .saturating_sub(1)
+            .clamp(1, 6);
         let workers = (0..n)
             .map(|_| {
                 let (shared, tx) = (shared.clone(), tx.clone());

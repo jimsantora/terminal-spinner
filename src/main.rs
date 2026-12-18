@@ -43,8 +43,29 @@ impl Drop for TerminalGuard {
     }
 }
 
+/// Whether to try the Kitty graphics renderer at all. It pre-renders and
+/// uploads ~100-200MB of frames, which only works well in a local terminal
+/// with a generous image cache (Ghostty, Kitty). Rex keeps a much smaller
+/// cache and relays everything through a server, and over SSH the upload
+/// is far too slow, so those get half-blocks unless `--kitty` forces it.
+fn want_kitty(args: &[String]) -> bool {
+    if args.iter().any(|a| a == "--halfblock") {
+        return false;
+    }
+    if args.iter().any(|a| a == "--kitty") {
+        return true;
+    }
+    let set = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
+    let rex = set("REX_BLOCK")
+        || set("REX_SERVER")
+        || std::env::var("TERM_PROGRAM").is_ok_and(|v| v.eq_ignore_ascii_case("rex"));
+    let remote = set("SSH_CONNECTION") || set("SSH_TTY");
+    !(rex || remote)
+}
+
 fn main() -> io::Result<()> {
-    let force_halfblock = std::env::args().skip(1).any(|a| a == "--halfblock");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let force_halfblock = !want_kitty(&args);
 
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
