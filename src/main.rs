@@ -63,8 +63,53 @@ fn want_kitty(args: &[String]) -> bool {
     !(rex || remote)
 }
 
+const HELP: &str = concat!(
+    "terminal-spinner ",
+    env!("CARGO_PKG_VERSION"),
+    "
+A fidget spinner for your terminal.
+
+USAGE:
+    terminal-spinner [OPTIONS]
+
+OPTIONS:
+        --kitty        Use the high-res Kitty graphics renderer even in Rex or over SSH
+        --halfblock    Use the half-block renderer (works in any true-color terminal)
+    -h, --help         Print this help and exit
+    -V, --version      Print the version and exit
+
+By default the Kitty renderer is used in local terminals that support Kitty
+graphics animation (Ghostty 1.4+, Kitty), and half-blocks everywhere else.
+
+CONTROLS:
+    Left/Right         Accelerate spin left / right
+    Space              Hard stop
+    ?                  Toggle the help popup
+    q, Esc, Ctrl+C     Quit
+"
+);
+
 fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    for arg in &args {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                print!("{HELP}");
+                return Ok(());
+            }
+            "-V" | "--version" => {
+                println!("terminal-spinner {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            "--kitty" | "--halfblock" => {}
+            other => {
+                eprintln!(
+                    "terminal-spinner: unknown option '{other}'\n\nTry 'terminal-spinner --help'."
+                );
+                std::process::exit(2);
+            }
+        }
+    }
     let force_halfblock = !want_kitty(&args);
 
     let default_hook = std::panic::take_hook();

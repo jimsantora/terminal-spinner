@@ -39,6 +39,8 @@ it. It uploads 100-200MB of pre-rendered frames, so it is skipped over SSH and
 in [Rex](https://www.superlogical.com/rex), which keeps a smaller image cache
 and relays everything through a server. Pass `--kitty` to try it there anyway.
 
+Run `terminal-spinner --help` for all options, or `--version` for the version.
+
 ## Requirements
 
 - A terminal with true-color (24-bit RGB) support
